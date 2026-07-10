@@ -413,8 +413,9 @@ class ProcessManager:
                     exe = cmdline_parts[0].lower()
                     is_our_xwinwrap = ("xwinwrap" in exe and "-ov" in cmdline_parts)
                     is_our_mpv = ("mpv" in exe and "--no-osc" in cmdline_parts and "--osd-level=0" in cmdline_parts)
+                    is_wallpaper_mpv = is_our_mpv and ("--keep-open=yes" in cmdline_parts)
                     
-                    if is_our_xwinwrap or (is_our_mpv and kill_previews):
+                    if is_our_xwinwrap or is_wallpaper_mpv or (is_our_mpv and kill_previews):
                         print(f"Terminating lingering process {pid}: {' '.join(cmdline_parts)}")
                         try:
                             os.kill(pid, signal.SIGTERM)
@@ -2330,6 +2331,10 @@ class MainWindow(QMainWindow):
         self.last_wallpaper_url = None
         self.last_wallpaper_resolution = None
         
+        # Retry variables
+        self.retry_count = 0
+        self.max_retries = 5
+        
         self.init_ui()
         
     def init_ui(self):
@@ -2523,6 +2528,7 @@ class MainWindow(QMainWindow):
         """)
         self.combo_resolution.setView(list_view)
         self.combo_resolution.setMinimumWidth(240)
+        self.combo_resolution.currentIndexChanged.connect(self.on_resolution_selection_changed)
         footer_row.addWidget(self.combo_resolution)
 
         self.txt_custom_res = QLineEdit()
@@ -2723,19 +2729,17 @@ class MainWindow(QMainWindow):
         if self.db.settings.get("autostart", False):
             self.set_autostart(True)
 
-        # Auto-restore last wallpaper if enabled
+        # Connect screen change signals
+        app_inst = QApplication.instance()
+        if app_inst:
+            app_inst.screenAdded.connect(self.handle_screen_change)
+            app_inst.screenRemoved.connect(self.handle_screen_change)
+            for screen in QApplication.screens():
+                screen.geometryChanged.connect(self.handle_screen_change)
+
+        # Auto-restore last wallpaper if enabled (delayed slightly to allow X11/system to settle)
         if self.db.settings.get("auto_restore", False):
-            url = self.db.settings.get("last_wallpaper_url", "")
-            resolution = self.db.settings.get("last_wallpaper_resolution", "")
-            name = self.db.settings.get("last_wallpaper_name", "")
-            if url and resolution:
-                self.active_url = url
-                self.active_wallpaper_name = name if name else "Live Wallpaper"
-                self.proc_manager.start_wallpaper(url, resolution)
-                self.status_bar.showMessage(f"Restored last wallpaper: {self.active_wallpaper_name}", 5000)
-                self.refresh_stream_item_active_states()
-                self.update_ui_state()
-        
+            QTimer.singleShot(2000, self.auto_restore_on_startup)
     # ----------------------------------------------------------------------
     # System Tray Integration
     # ----------------------------------------------------------------------
@@ -3063,28 +3067,109 @@ Terminal=false
     # ----------------------------------------------------------------------
     # Screen Geometry & Resolutions
     # ----------------------------------------------------------------------
+    def format_x11_geometry(self, width: int, height: int, x: int, y: int) -> str:
+        """Formats screen geometry coordinates correctly into X11 geometry syntax."""
+        x_sign = "+" if x >= 0 else ""
+        y_sign = "+" if y >= 0 else ""
+        return f"{width}x{height}{x_sign}{x}{y_sign}{y}"
+
+    def resolve_geometry(self, res_type: str) -> str:
+        """Resolves a monitor identifier or custom string to an X11 geometry string."""
+        if not res_type:
+            return ""
+        if res_type == "custom":
+            return self.txt_custom_res.text().strip()
+        elif res_type == "combined":
+            screens = QApplication.screens()
+            if len(screens) > 1:
+                min_x = min(s.geometry().x() for s in screens)
+                min_y = min(s.geometry().y() for s in screens)
+                max_x = max(s.geometry().x() + s.geometry().width() for s in screens)
+                max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
+                return self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
+            elif screens:
+                g = screens[0].geometry()
+                return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+            return ""
+        elif res_type.startswith("monitor:"):
+            monitor_name = res_type.split(":", 1)[1]
+            for s in QApplication.screens():
+                if s.name() == monitor_name:
+                    g = s.geometry()
+                    return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+            # Fallback if the monitor name is not found
+            screens = QApplication.screens()
+            if screens:
+                g = screens[0].geometry()
+                return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+            return ""
+        else:
+            # Backward compatibility for raw X11 geometry strings
+            return res_type
+
     def init_resolution_selector(self):
+        self.combo_resolution.blockSignals(True)
         self.combo_resolution.clear()
         
         screens = QApplication.screens()
         for s in screens:
             g = s.geometry()
-            res_str = f"{g.width()}x{g.height()}+{g.x()}+{g.y()}"
-            self.combo_resolution.addItem(f"Monitor: {s.name()} ({res_str})", res_str)
+            res_str = self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+            self.combo_resolution.addItem(f"Monitor: {s.name()} ({res_str})", f"monitor:{s.name()}")
             
         if len(screens) > 1:
             min_x = min(s.geometry().x() for s in screens)
             min_y = min(s.geometry().y() for s in screens)
             max_x = max(s.geometry().x() + s.geometry().width() for s in screens)
             max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
-            combined_str = f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}"
-            self.combo_resolution.addItem(f"Combined Monitors ({combined_str})", combined_str)
+            combined_str = self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
+            self.combo_resolution.addItem(f"Combined Monitors ({combined_str})", "combined")
             
         self.combo_resolution.addItem("Custom Resolution...", "custom")
-        self.combo_resolution.currentIndexChanged.connect(self.on_resolution_selection_changed)
         
-        if screens:
-            self.combo_resolution.setCurrentIndex(0)
+        # Select the saved or default resolution
+        saved_res = self.db.settings.get("last_wallpaper_resolution", "")
+        selected_index = 0
+        if saved_res:
+            idx = self.combo_resolution.findData(saved_res)
+            if idx != -1:
+                selected_index = idx
+            else:
+                # If it's a raw resolution string from old version or custom, we handle it
+                if not (saved_res.startswith("monitor:") or saved_res == "combined" or saved_res == "custom"):
+                    # Check if any monitor matches this geometry
+                    matched_monitor = None
+                    for s in screens:
+                        g = s.geometry()
+                        s_geom = self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+                        if s_geom == saved_res:
+                            matched_monitor = f"monitor:{s.name()}"
+                            break
+                    
+                    if not matched_monitor and len(screens) > 1:
+                        # Check if it matches combined geometry
+                        min_x = min(s.geometry().x() for s in screens)
+                        min_y = min(s.geometry().y() for s in screens)
+                        max_x = max(s.geometry().x() + s.geometry().width() for s in screens)
+                        max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
+                        combined_str = self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
+                        if combined_str == saved_res:
+                            matched_monitor = "combined"
+                            
+                    if matched_monitor:
+                        idx_geom = self.combo_resolution.findData(matched_monitor)
+                        if idx_geom != -1:
+                            selected_index = idx_geom
+                    else:
+                        idx_custom = self.combo_resolution.findData("custom")
+                        if idx_custom != -1:
+                            selected_index = idx_custom
+                            self.txt_custom_res.setText(saved_res)
+        
+        if screens and selected_index < self.combo_resolution.count():
+            self.combo_resolution.setCurrentIndex(selected_index)
+            
+        self.combo_resolution.blockSignals(False)
         self.on_resolution_selection_changed()
         
     def on_resolution_selection_changed(self):
@@ -3101,11 +3186,13 @@ Terminal=false
             self.txt_custom_res.setVisible(False)
             self.txt_custom_res.setEnabled(False)
             
-    def get_selected_resolution(self):
+    def get_selected_resolution(self) -> str:
         selected_data = self.combo_resolution.currentData()
+        if not selected_data:
+            return ""
         if selected_data == "custom":
             return self.txt_custom_res.text().strip()
-        return selected_data
+        return self.resolve_geometry(selected_data)
 
     # ----------------------------------------------------------------------
     # Control Actions: Preview & Wallpaper
@@ -3151,14 +3238,21 @@ Terminal=false
         # Keep preview running seamlessly by NOT calling stop_selected_preview() here
         self.active_wallpaper_name = stream.get("name", "Live Wallpaper")
         self.active_url = url
+        self.retry_count = 0  # Reset retry counter on new manual application
         self.proc_manager.start_wallpaper(url, resolution)
         self.update_ui_state()
         self.refresh_stream_item_active_states()
         self.status_bar.showMessage("Wallpaper deployed successfully.", 4000)
         
         # Save active wallpaper state
+        resolution_identifier = self.combo_resolution.currentData()
+        if resolution_identifier == "custom":
+            resolution_identifier = self.txt_custom_res.text().strip()
+        elif not resolution_identifier:
+            resolution_identifier = resolution
+            
         self.db.settings["last_wallpaper_url"] = url
-        self.db.settings["last_wallpaper_resolution"] = resolution
+        self.db.settings["last_wallpaper_resolution"] = resolution_identifier
         self.db.settings["last_wallpaper_name"] = stream.get("name", "")
         self.db.save_settings()
         
@@ -3166,6 +3260,7 @@ Terminal=false
         self.proc_manager.stop_wallpaper()
         self.active_wallpaper_name = None
         self.active_url = None
+        self.retry_count = 0  # Reset retry counter on manual stop
         
         # Clear active wallpaper state
         self.db.settings["last_wallpaper_url"] = ""
@@ -3189,16 +3284,47 @@ Terminal=false
             self.status_bar.showMessage("Wallpaper playback paused (CPU usage reduced).", 3000)
         self.update_ui_state()
         
+    def retry_restore_wallpaper(self):
+        """Attempts to restart the wallpaper after an unexpected process exit/crash."""
+        if not hasattr(self, 'active_url') or not self.active_url:
+            return
+        if not self.proc_manager.wallpaper_process:
+            resolution_identifier = self.db.settings.get("last_wallpaper_resolution") or self.combo_resolution.currentData()
+            if resolution_identifier:
+                geom = self.resolve_geometry(resolution_identifier)
+                if geom:
+                    self.status_bar.showMessage(f"Retrying wallpaper connection (Attempt {self.retry_count}/{self.max_retries})...", 4000)
+                    self.proc_manager.start_wallpaper(self.active_url, geom)
+                    self.update_ui_state()
+
     def monitor_background_processes(self):
         """Active poll loop checking if the background wallpaper process has crashed/exited."""
         if self.proc_manager.wallpaper_process:
             if self.proc_manager.wallpaper_process.poll() is not None:
                 self.proc_manager.wallpaper_process = None
-                self.active_wallpaper_name = None
-                self.active_url = None
-                self.update_ui_state()
-                self.refresh_stream_item_active_states()
-                self.status_bar.showMessage("Wallpaper background engine stopped unexpectedly.", 5000)
+                
+                # Check if we should attempt a retry/reconnect (primarily for network streams)
+                is_network = self.active_url and (self.active_url.startswith("http://") or self.active_url.startswith("https://"))
+                is_local = not is_network
+                local_retry_limit = 2
+                
+                limit = self.max_retries if is_network else local_retry_limit
+                
+                if self.active_url and self.retry_count < limit:
+                    self.retry_count += 1
+                    delay = min(2000 * (2 ** (self.retry_count - 1)), 30000)
+                    
+                    self.lbl_status.setText(f"● Reconnecting... (Attempt {self.retry_count}/{limit})")
+                    self.lbl_status.setStyleSheet("color: #ffb703; font-weight: 600; font-size: 11px; margin-right: 12px;")
+                    self.status_bar.showMessage(f"Wallpaper engine exited. Retrying in {delay // 1000} seconds...", 5000)
+                    QTimer.singleShot(delay, self.retry_restore_wallpaper)
+                else:
+                    self.active_wallpaper_name = None
+                    self.active_url = None
+                    self.retry_count = 0
+                    self.update_ui_state()
+                    self.refresh_stream_item_active_states()
+                    self.status_bar.showMessage("Wallpaper background engine stopped unexpectedly.", 5000)
 
     def update_ui_state(self):
         is_running = self.proc_manager.wallpaper_process is not None
@@ -3232,15 +3358,20 @@ Terminal=false
             # System is going to sleep
             is_running = self.proc_manager.wallpaper_process is not None
             if is_running:
-                current_item = self.lst_streams.currentItem()
-                if current_item:
-                    stream = current_item.data(Qt.ItemDataRole.UserRole)
-                    self.last_wallpaper_url = stream.get("url")
-                    self.last_wallpaper_resolution = self.get_selected_resolution()
+                url = self.active_url or self.db.settings.get("last_wallpaper_url")
+                resolution_identifier = self.db.settings.get("last_wallpaper_resolution")
+                
+                if not resolution_identifier:
+                    selected_data = self.combo_resolution.currentData()
+                    resolution_identifier = self.txt_custom_res.text().strip() if selected_data == "custom" else selected_data
+                
+                if url and resolution_identifier:
+                    self.last_wallpaper_url = url
+                    self.last_wallpaper_resolution = resolution_identifier
                     self.restart_wallpaper_on_wake = True
                 
                 # Turn off player processes to prevent buffer hang issues and save resources
-                self.stop_wallpaper()
+                self.proc_manager.stop_wallpaper()
                 self.stop_selected_preview()
         else:
             # System is waking up from sleep
@@ -3248,8 +3379,17 @@ Terminal=false
                 self.lbl_status.setText("Status: Reconnecting stream after system wake...")
                 self.lbl_status.setStyleSheet("color: #ffb703; font-weight: bold; font-size: 11px; margin-right: 12px;")
                 
-                # Give network cards 10 seconds to fully reconnect to the network
-                QTimer.singleShot(10000, self.auto_resume_after_wake)
+                # Check if it's a local video
+                is_local = not (self.last_wallpaper_url.startswith("http://") or self.last_wallpaper_url.startswith("https://"))
+                for stream in self.db.streams:
+                    if stream.get("url") == self.last_wallpaper_url:
+                        is_local = stream.get("is_local", False)
+                        break
+                
+                # Local videos resume almost immediately (e.g. 1.5s to let X11 settle)
+                # Network streams get 10s to let network interface reconnect
+                delay_ms = 1500 if is_local else 10000
+                QTimer.singleShot(delay_ms, self.auto_resume_after_wake)
 
     def auto_resume_after_wake(self):
         """Restores the wallpaper once the network has had time to reconnect."""
@@ -3263,14 +3403,59 @@ Terminal=false
                     self.active_wallpaper_name = stream.get("name")
                     break
             
-            self.proc_manager.start_wallpaper(self.last_wallpaper_url, self.last_wallpaper_resolution)
-            self.update_ui_state()
+            self.retry_count = 0  # Reset retry count for wakeup attempt
+            geom = self.resolve_geometry(self.last_wallpaper_resolution)
+            if geom:
+                self.proc_manager.start_wallpaper(self.last_wallpaper_url, geom)
+                self.update_ui_state()
             
             # Reset sleep-handling state
             self.restart_wallpaper_on_wake = False
             self.last_wallpaper_url = None
             self.last_wallpaper_resolution = None
 
+    def auto_restore_on_startup(self):
+        """Restores the last active wallpaper at startup after a short delay to let X11 settle."""
+        if self.db.settings.get("auto_restore", False):
+            url = self.db.settings.get("last_wallpaper_url", "")
+            resolution_identifier = self.db.settings.get("last_wallpaper_resolution", "")
+            name = self.db.settings.get("last_wallpaper_name", "")
+            if url and resolution_identifier:
+                geom = self.resolve_geometry(resolution_identifier)
+                if geom:
+                    self.active_url = url
+                    self.active_wallpaper_name = name if name else "Live Wallpaper"
+                    self.retry_count = 0  # Reset retry count for startup attempt
+                    self.proc_manager.start_wallpaper(url, geom)
+                    self.status_bar.showMessage(f"Restored last wallpaper: {self.active_wallpaper_name}", 5000)
+                    self.refresh_stream_item_active_states()
+                    self.update_ui_state()
+
+    def handle_screen_change(self):
+        """Triggered when monitors are connected, disconnected, or resized."""
+        if not hasattr(self, 'combo_resolution') or not hasattr(self, 'db'):
+            return
+            
+        print("Screen configuration change detected.")
+        self.init_resolution_selector()
+        
+        # Disconnect geometryChanged from old screens and connect to new ones
+        for screen in QApplication.screens():
+            try:
+                screen.geometryChanged.disconnect(self.handle_screen_change)
+            except TypeError:
+                pass
+            screen.geometryChanged.connect(self.handle_screen_change)
+            
+        # If a wallpaper was active, check if we need to restart/update it to match new geometry
+        if self.active_url:
+            saved_res = self.db.settings.get("last_wallpaper_resolution", "")
+            if saved_res:
+                geom = self.resolve_geometry(saved_res)
+                if geom:
+                    self.status_bar.showMessage("Adapting wallpaper to screen configuration change...", 3000)
+                    self.proc_manager.start_wallpaper(self.active_url, geom)
+                    self.update_ui_state()
     # ==============================================================================
     # Stylesheet (Modern Dark Slate Theme — 60/30/10 Palette)
     # ==============================================================================
