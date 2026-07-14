@@ -373,11 +373,16 @@ class ProcessManager:
     """Spawns, monitors, and cleanly terminates background preview and wallpaper players."""
     def __init__(self):
         self.preview_process = None
-        self.wallpaper_process = None
-        self.is_paused = False
+        self.wallpaper_processes = {}  # dict[str, subprocess.Popen]
+        self.paused_monitors = set()  # set[str]
         # Clean up any lingering players from crashed/previous runs on startup
         self.kill_all_lingering_players(kill_previews=True)
-        
+
+    @property
+    def is_paused(self) -> bool:
+        if not self.wallpaper_processes:
+            return False
+        return all(m in self.paused_monitors for m in self.wallpaper_processes)
     def kill_all_lingering_players(self, kill_previews=True):
         """Scans /proc to find and terminate any running xwinwrap or mpv processes matching our signatures."""
         import os
@@ -471,75 +476,84 @@ class ProcessManager:
             self.terminate_process_group(self.preview_process)
             self.preview_process = None
             
-    def start_wallpaper(self, url, resolution):
-        """Deploys a live stream wallpaper in the background using xwinwrap and mpv."""
+    def start_wallpaper(self, url, geometries):
+        """Deploys live stream wallpapers in the background using xwinwrap and mpv."""
         self.stop_wallpaper()
         
-        # Deploy wallpaper using the user specified structure
-        cmd = [
-            "xwinwrap",
-            "-ov",
-            "-g", resolution,
-            "--",
-            "mpv",
-            "-wid", "WID",
-            "--no-osc",
-            "--osd-level=0",
-            "--input-default-bindings=no",
-            "--input-vo-keyboard=no",
-            "--no-audio",
-            "--keep-open=yes",
-            "--loop-file=inf",
-            "--ytdl-format=bestvideo",
-            url
-        ]
-        
-        try:
-            self.wallpaper_process = subprocess.Popen(
-                cmd,
-                preexec_fn=os.setsid,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            self.is_paused = False
-        except Exception as e:
-            print(f"Failed to deploy live wallpaper: {e}")
+        if isinstance(geometries, str):
+            geometries = {"default": geometries}
             
+        for monitor_name, resolution in geometries.items():
+            cmd = [
+                "xwinwrap",
+                "-ov",
+                "-g", resolution,
+                "--",
+                "mpv",
+                "-wid", "WID",
+                "--no-osc",
+                "--osd-level=0",
+                "--input-default-bindings=no",
+                "--input-vo-keyboard=no",
+                "--no-audio",
+                "--keep-open=yes",
+                "--loop-file=inf",
+                "--ytdl-format=bestvideo",
+                url
+            ]
+            
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    preexec_fn=os.setsid,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                self.wallpaper_processes[monitor_name] = proc
+            except Exception as e:
+                print(f"Failed to deploy live wallpaper on {monitor_name}: {e}")
+                
     def stop_wallpaper(self):
-        """Kills the background xwinwrap and mpv wallpaper process group."""
-        if self.wallpaper_process:
-            self.terminate_process_group(self.wallpaper_process)
-            self.wallpaper_process = None
-        self.is_paused = False
+        """Kills the background xwinwrap and mpv wallpaper process groups."""
+        for proc in list(self.wallpaper_processes.values()):
+            self.terminate_process_group(proc)
+        self.wallpaper_processes.clear()
+        self.paused_monitors.clear()
         # Make absolutely sure all lingering wallpaper processes are terminated, but preserve active preview
         self.kill_all_lingering_players(kill_previews=False)
             
     def pause_wallpaper(self):
-        """Sends SIGSTOP to pause playback of the wallpaper process group (saving CPU)."""
-        if not self.wallpaper_process:
+        """Sends SIGSTOP to pause playback of all wallpaper process groups (saving CPU)."""
+        if not self.wallpaper_processes:
             return False
-        try:
-            pgid = os.getpgid(self.wallpaper_process.pid)
-            os.killpg(pgid, signal.SIGSTOP)
-            self.is_paused = True
-            return True
-        except Exception as e:
-            print(f"Failed to pause wallpaper process group: {e}")
-            return False
-            
+        success = False
+        for monitor_name, proc in self.wallpaper_processes.items():
+            if monitor_name not in self.paused_monitors:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGSTOP)
+                    self.paused_monitors.add(monitor_name)
+                    success = True
+                except Exception as e:
+                    print(f"Failed to pause wallpaper process group for {monitor_name}: {e}")
+        return success
+        
     def resume_wallpaper(self):
-        """Sends SIGCONT to resume playback of the wallpaper process group."""
-        if not self.wallpaper_process:
+        """Sends SIGCONT to resume playback of all wallpaper process groups."""
+        if not self.wallpaper_processes:
             return False
-        try:
-            pgid = os.getpgid(self.wallpaper_process.pid)
-            os.killpg(pgid, signal.SIGCONT)
-            self.is_paused = False
-            return True
-        except Exception as e:
-            print(f"Failed to resume wallpaper process group: {e}")
-            return False
-            
+        success = False
+        for monitor_name in list(self.paused_monitors):
+            proc = self.wallpaper_processes.get(monitor_name)
+            if proc:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGCONT)
+                    success = True
+                except Exception as e:
+                    print(f"Failed to resume wallpaper process group for {monitor_name}: {e}")
+        self.paused_monitors.clear()
+        return success
     def terminate_process_group(self, proc):
         """Robustly terminates a subprocess and all its children via pgid."""
         if proc is None:
@@ -3073,39 +3087,34 @@ Terminal=false
         y_sign = "+" if y >= 0 else ""
         return f"{width}x{height}{x_sign}{x}{y_sign}{y}"
 
-    def resolve_geometry(self, res_type: str) -> str:
-        """Resolves a monitor identifier or custom string to an X11 geometry string."""
+    def resolve_geometry(self, res_type: str) -> dict[str, str]:
+        """Resolves a monitor identifier or custom string to a dict of {monitor_name: X11_geometry_string}."""
         if not res_type:
-            return ""
+            return {}
         if res_type == "custom":
-            return self.txt_custom_res.text().strip()
-        elif res_type == "combined":
+            return {"custom": self.txt_custom_res.text().strip()}
+        elif res_type in ("combined", "all"):
             screens = QApplication.screens()
-            if len(screens) > 1:
-                min_x = min(s.geometry().x() for s in screens)
-                min_y = min(s.geometry().y() for s in screens)
-                max_x = max(s.geometry().x() + s.geometry().width() for s in screens)
-                max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
-                return self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
-            elif screens:
-                g = screens[0].geometry()
-                return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
-            return ""
+            res = {}
+            for s in screens:
+                g = s.geometry()
+                res[s.name()] = self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+            return res
         elif res_type.startswith("monitor:"):
             monitor_name = res_type.split(":", 1)[1]
             for s in QApplication.screens():
                 if s.name() == monitor_name:
                     g = s.geometry()
-                    return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
+                    return {monitor_name: self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())}
             # Fallback if the monitor name is not found
             screens = QApplication.screens()
             if screens:
                 g = screens[0].geometry()
-                return self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())
-            return ""
+                return {screens[0].name(): self.format_x11_geometry(g.width(), g.height(), g.x(), g.y())}
+            return {}
         else:
             # Backward compatibility for raw X11 geometry strings
-            return res_type
+            return {"default": res_type}
 
     def init_resolution_selector(self):
         self.combo_resolution.blockSignals(True)
@@ -3118,17 +3127,15 @@ Terminal=false
             self.combo_resolution.addItem(f"Monitor: {s.name()} ({res_str})", f"monitor:{s.name()}")
             
         if len(screens) > 1:
-            min_x = min(s.geometry().x() for s in screens)
-            min_y = min(s.geometry().y() for s in screens)
-            max_x = max(s.geometry().x() + s.geometry().width() for s in screens)
-            max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
-            combined_str = self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
-            self.combo_resolution.addItem(f"Combined Monitors ({combined_str})", "combined")
+            self.combo_resolution.addItem("All Monitors", "all")
             
         self.combo_resolution.addItem("Custom Resolution...", "custom")
         
         # Select the saved or default resolution
         saved_res = self.db.settings.get("last_wallpaper_resolution", "")
+        if saved_res == "combined":
+            saved_res = "all"
+            
         selected_index = 0
         if saved_res:
             idx = self.combo_resolution.findData(saved_res)
@@ -3136,7 +3143,7 @@ Terminal=false
                 selected_index = idx
             else:
                 # If it's a raw resolution string from old version or custom, we handle it
-                if not (saved_res.startswith("monitor:") or saved_res == "combined" or saved_res == "custom"):
+                if not (saved_res.startswith("monitor:") or saved_res == "all" or saved_res == "custom"):
                     # Check if any monitor matches this geometry
                     matched_monitor = None
                     for s in screens:
@@ -3154,7 +3161,7 @@ Terminal=false
                         max_y = max(s.geometry().y() + s.geometry().height() for s in screens)
                         combined_str = self.format_x11_geometry(max_x - min_x, max_y - min_y, min_x, min_y)
                         if combined_str == saved_res:
-                            matched_monitor = "combined"
+                            matched_monitor = "all"
                             
                     if matched_monitor:
                         idx_geom = self.combo_resolution.findData(matched_monitor)
@@ -3186,12 +3193,12 @@ Terminal=false
             self.txt_custom_res.setVisible(False)
             self.txt_custom_res.setEnabled(False)
             
-    def get_selected_resolution(self) -> str:
+    def get_selected_resolution(self) -> dict[str, str]:
         selected_data = self.combo_resolution.currentData()
         if not selected_data:
-            return ""
+            return {}
         if selected_data == "custom":
-            return self.txt_custom_res.text().strip()
+            return {"custom": self.txt_custom_res.text().strip()}
         return self.resolve_geometry(selected_data)
 
     # ----------------------------------------------------------------------
@@ -3273,7 +3280,7 @@ Terminal=false
         self.status_bar.showMessage("Wallpaper playback stopped.", 4000)
         
     def toggle_pause_wallpaper(self):
-        if not self.proc_manager.wallpaper_process:
+        if not self.proc_manager.wallpaper_processes:
             return
             
         if self.proc_manager.is_paused:
@@ -3288,7 +3295,7 @@ Terminal=false
         """Attempts to restart the wallpaper after an unexpected process exit/crash."""
         if not hasattr(self, 'active_url') or not self.active_url:
             return
-        if not self.proc_manager.wallpaper_process:
+        if not self.proc_manager.wallpaper_processes:
             resolution_identifier = self.db.settings.get("last_wallpaper_resolution") or self.combo_resolution.currentData()
             if resolution_identifier:
                 geom = self.resolve_geometry(resolution_identifier)
@@ -3298,36 +3305,40 @@ Terminal=false
                     self.update_ui_state()
 
     def monitor_background_processes(self):
-        """Active poll loop checking if the background wallpaper process has crashed/exited."""
-        if self.proc_manager.wallpaper_process:
-            if self.proc_manager.wallpaper_process.poll() is not None:
-                self.proc_manager.wallpaper_process = None
-                
-                # Check if we should attempt a retry/reconnect (primarily for network streams)
-                is_network = self.active_url and (self.active_url.startswith("http://") or self.active_url.startswith("https://"))
-                is_local = not is_network
-                local_retry_limit = 2
-                
-                limit = self.max_retries if is_network else local_retry_limit
-                
-                if self.active_url and self.retry_count < limit:
-                    self.retry_count += 1
-                    delay = min(2000 * (2 ** (self.retry_count - 1)), 30000)
+        """Active poll loop checking if the background wallpaper processes have crashed/exited."""
+        crashed_monitors = []
+        for monitor_name, proc in list(self.proc_manager.wallpaper_processes.items()):
+            if proc.poll() is not None:
+                crashed_monitors.append(monitor_name)
+                del self.proc_manager.wallpaper_processes[monitor_name]
+                if monitor_name in self.proc_manager.paused_monitors:
+                    self.proc_manager.paused_monitors.remove(monitor_name)
                     
-                    self.lbl_status.setText(f"● Reconnecting... (Attempt {self.retry_count}/{limit})")
-                    self.lbl_status.setStyleSheet("color: #ffb703; font-weight: 600; font-size: 11px; margin-right: 12px;")
-                    self.status_bar.showMessage(f"Wallpaper engine exited. Retrying in {delay // 1000} seconds...", 5000)
-                    QTimer.singleShot(delay, self.retry_restore_wallpaper)
-                else:
-                    self.active_wallpaper_name = None
-                    self.active_url = None
-                    self.retry_count = 0
-                    self.update_ui_state()
-                    self.refresh_stream_item_active_states()
-                    self.status_bar.showMessage("Wallpaper background engine stopped unexpectedly.", 5000)
-
+        if crashed_monitors:
+            # Check if we should attempt a retry/reconnect (primarily for network streams)
+            is_network = self.active_url and (self.active_url.startswith("http://") or self.active_url.startswith("https://"))
+            is_local = not is_network
+            local_retry_limit = 2
+            
+            limit = self.max_retries if is_network else local_retry_limit
+            
+            if self.active_url and self.retry_count < limit:
+                self.retry_count += 1
+                delay = min(2000 * (2 ** (self.retry_count - 1)), 30000)
+                
+                self.lbl_status.setText(f"● Reconnecting... (Attempt {self.retry_count}/{limit})")
+                self.lbl_status.setStyleSheet("color: #ffb703; font-weight: 600; font-size: 11px; margin-right: 12px;")
+                self.status_bar.showMessage(f"Wallpaper engine exited on {', '.join(crashed_monitors)}. Retrying in {delay // 1000} seconds...", 5000)
+                QTimer.singleShot(delay, self.retry_restore_wallpaper)
+            else:
+                self.active_wallpaper_name = None
+                self.active_url = None
+                self.retry_count = 0
+                self.update_ui_state()
+                self.refresh_stream_item_active_states()
+                self.status_bar.showMessage("Wallpaper background engine stopped unexpectedly on one or more monitors.", 5000)
     def update_ui_state(self):
-        is_running = self.proc_manager.wallpaper_process is not None
+        is_running = len(self.proc_manager.wallpaper_processes) > 0
         is_paused = self.proc_manager.is_paused
         
         self.action_stop.setEnabled(is_running)
@@ -3356,7 +3367,7 @@ Terminal=false
         """Cleanly stops wallpaper before suspend and schedules restore upon wake."""
         if entering:
             # System is going to sleep
-            is_running = self.proc_manager.wallpaper_process is not None
+            is_running = len(self.proc_manager.wallpaper_processes) > 0
             if is_running:
                 url = self.active_url or self.db.settings.get("last_wallpaper_url")
                 resolution_identifier = self.db.settings.get("last_wallpaper_resolution")
@@ -3449,12 +3460,15 @@ Terminal=false
             
         # If a wallpaper was active, check if we need to restart/update it to match new geometry
         if self.active_url:
+            was_paused = self.proc_manager.is_paused
             saved_res = self.db.settings.get("last_wallpaper_resolution", "")
             if saved_res:
                 geom = self.resolve_geometry(saved_res)
                 if geom:
                     self.status_bar.showMessage("Adapting wallpaper to screen configuration change...", 3000)
                     self.proc_manager.start_wallpaper(self.active_url, geom)
+                    if was_paused:
+                        self.proc_manager.pause_wallpaper()
                     self.update_ui_state()
     # ==============================================================================
     # Stylesheet (Modern Dark Slate Theme — 60/30/10 Palette)
