@@ -483,13 +483,16 @@ class ProcessManager:
         if isinstance(geometries, str):
             geometries = {"default": geometries}
             
-        for monitor_name, resolution in geometries.items():
+        for i, (monitor_name, resolution) in enumerate(geometries.items()):
+            if i > 0:
+                import time
+                time.sleep(0.25)  # Stagger to prevent X11 window stacking races
+                
             cmd = [
                 "xwinwrap",
                 "-ni",
                 "-s",
                 "-nf",
-                "-b",
                 "-ov",
                 "-g", resolution,
                 "--",
@@ -520,28 +523,23 @@ class ProcessManager:
         self._lower_wallpaper_windows()
 
     def _lower_wallpaper_windows(self):
-        """Force xwinwrap overlay windows below all normal windows using wmctrl."""
+        """Force all xwinwrap overlay windows to the bottom using xdotool (off main thread)."""
+        import threading
+        threading.Thread(target=self._lower_wallpaper_windows_worker, daemon=True).start()
+
+    def _lower_wallpaper_windows_worker(self):
         import shutil
         import time
-        if not shutil.which("wmctrl"):
+        if not shutil.which("xdotool"):
             return
-        time.sleep(0.3)  # let windows map
+        time.sleep(0.5)  # allow windows and mpv embedding to map
         try:
-            result = subprocess.run(
-                ["wmctrl", "-l", "-x"],
-                capture_output=True, text=True, timeout=5
+            subprocess.run(
+                ["xdotool", "search", "--class", "xwinwrap", "windowlower"],
+                capture_output=True, timeout=5
             )
-            for line in result.stdout.splitlines():
-                parts = line.split(None, 4)
-                if len(parts) >= 3 and "xwinwrap" in parts[2].lower():
-                    wid = parts[0]
-                    subprocess.run(
-                        ["wmctrl", "-i", "-r", wid, "-b", "add,below"],
-                        capture_output=True, timeout=2
-                    )
         except Exception as e:
-            print(f"Failed to lower wallpaper windows: {e}")
-                
+            print(f"Failed to lower wallpaper windows via xdotool: {e}")
     def stop_wallpaper(self):
         """Kills the background xwinwrap and mpv wallpaper process groups."""
         for proc in list(self.wallpaper_processes.values()):
