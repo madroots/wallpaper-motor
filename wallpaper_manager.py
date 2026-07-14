@@ -486,6 +486,10 @@ class ProcessManager:
         for monitor_name, resolution in geometries.items():
             cmd = [
                 "xwinwrap",
+                "-ni",
+                "-s",
+                "-nf",
+                "-b",
                 "-ov",
                 "-g", resolution,
                 "--",
