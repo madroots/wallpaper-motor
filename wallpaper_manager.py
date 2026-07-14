@@ -521,6 +521,10 @@ class ProcessManager:
 
     def _lower_wallpaper_windows(self):
         """Force xwinwrap overlay windows below all normal windows using wmctrl."""
+        import threading
+        threading.Thread(target=self._lower_wallpaper_windows_worker, daemon=True).start()
+
+    def _lower_wallpaper_windows_worker(self):
         import shutil
         import time
         if not shutil.which("wmctrl"):
