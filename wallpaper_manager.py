@@ -2377,9 +2377,9 @@ class MainWindow(QMainWindow):
         # Retry variables
         self.retry_count = 0
         self.max_retries = 5
+        self.is_reconnecting = False
         
         self.init_ui()
-        
     def init_ui(self):
         self.setWindowTitle("Wallpaper Motor")
         self.setMinimumSize(950, 650)
@@ -3297,6 +3297,7 @@ Terminal=false
         self.active_wallpaper_name = None
         self.active_url = None
         self.retry_count = 0  # Reset retry counter on manual stop
+        self.is_reconnecting = False
         
         # Clear active wallpaper state
         self.db.settings["last_wallpaper_url"] = ""
@@ -3305,7 +3306,6 @@ Terminal=false
         self.db.save_settings()
         
         self.update_ui_state()
-        self.refresh_stream_item_active_states()
         self.status_bar.showMessage("Wallpaper playback stopped.", 4000)
         
     def toggle_pause_wallpaper(self):
@@ -3322,17 +3322,19 @@ Terminal=false
         
     def retry_restore_wallpaper(self):
         """Attempts to restart the wallpaper after an unexpected process exit/crash."""
-        if not hasattr(self, 'active_url') or not self.active_url:
-            return
-        if not self.proc_manager.wallpaper_processes:
-            resolution_identifier = self.db.settings.get("last_wallpaper_resolution") or self.combo_resolution.currentData()
-            if resolution_identifier:
-                geom = self.resolve_geometry(resolution_identifier)
-                if geom:
-                    self.status_bar.showMessage(f"Retrying wallpaper connection (Attempt {self.retry_count}/{self.max_retries})...", 4000)
-                    self.proc_manager.start_wallpaper(self.active_url, geom)
-                    self.update_ui_state()
-
+        try:
+            if not hasattr(self, 'active_url') or not self.active_url:
+                return
+            if not self.proc_manager.wallpaper_processes:
+                resolution_identifier = self.db.settings.get("last_wallpaper_resolution") or self.combo_resolution.currentData()
+                if resolution_identifier:
+                    geom = self.resolve_geometry(resolution_identifier)
+                    if geom:
+                        self.status_bar.showMessage(f"Retrying wallpaper connection (Attempt {self.retry_count}/{self.max_retries})...", 4000)
+                        self.proc_manager.start_wallpaper(self.active_url, geom)
+        finally:
+            self.is_reconnecting = False
+            self.update_ui_state()
     def monitor_background_processes(self):
         """Active poll loop checking if the background wallpaper processes have crashed/exited."""
         crashed_monitors = []
@@ -3358,6 +3360,8 @@ Terminal=false
                 self.lbl_status.setText(f"● Reconnecting... (Attempt {self.retry_count}/{limit})")
                 self.lbl_status.setStyleSheet("color: #ffb703; font-weight: 600; font-size: 11px; margin-right: 12px;")
                 self.status_bar.showMessage(f"Wallpaper engine exited on {', '.join(crashed_monitors)}. Retrying in {delay // 1000} seconds...", 5000)
+                self.is_reconnecting = True
+                self.update_ui_state()
                 QTimer.singleShot(delay, self.retry_restore_wallpaper)
             else:
                 self.active_wallpaper_name = None
@@ -3369,23 +3373,26 @@ Terminal=false
     def update_ui_state(self):
         is_running = len(self.proc_manager.wallpaper_processes) > 0
         is_paused = self.proc_manager.is_paused
+        is_reconnecting = getattr(self, 'is_reconnecting', False)
         
-        self.action_stop.setEnabled(is_running)
-        self.action_pause.setEnabled(is_running)
+        self.action_stop.setEnabled(is_running or is_reconnecting)
+        self.action_pause.setEnabled(is_running and not is_reconnecting)
         
         if is_paused:
             self.action_pause.setText("Resume")
         else:
             self.action_pause.setText("Pause")
             
-        self.btn_apply.setEnabled(not is_running)
-        self.btn_stop.setEnabled(is_running)
+        self.btn_apply.setEnabled(not is_running and not is_reconnecting)
+        self.btn_stop.setEnabled(is_running or is_reconnecting)
         
         if is_running:
             state = "Paused" if is_paused else "Active"
             self.lbl_status.setText(f"● {state} — {self.active_wallpaper_name}")
             self.lbl_status.setStyleSheet("color: #00b4d8; font-weight: 600; font-size: 11px; margin-right: 12px;")
             self.tray_icon.setToolTip(f"Wallpaper Motor — {state}")
+        elif is_reconnecting:
+            self.tray_icon.setToolTip("Wallpaper Motor — Reconnecting")
         else:
             self.lbl_status.setText("● Inactive")
             self.lbl_status.setStyleSheet("color: #4a5568; font-size: 11px; margin-right: 12px;")
