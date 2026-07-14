@@ -490,6 +490,8 @@ class ProcessManager:
                 "-s",
                 "-nf",
                 "-b",
+                "-un",
+                "-fdt",
                 "-ov",
                 "-g", resolution,
                 "--",
