@@ -3643,9 +3643,9 @@ Terminal=false
 
         /* ── Stop Wallpaper (desaturated destructive state) ── */
         QPushButton#btn-stop {
-            background-color: #1e2029;
-            border: 1px solid #4a2530;
-            color: #e63946;
+            background-color: #7d1a22;
+            border: 1px solid #e63946;
+            color: #ffffff;
             font-size: 13px;
             font-weight: 700;
             padding: 9px 22px;
