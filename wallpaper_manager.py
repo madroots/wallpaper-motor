@@ -493,7 +493,6 @@ class ProcessManager:
                 "-ni",
                 "-s",
                 "-nf",
-                "-b",
                 "-ov",
                 "-g", resolution,
                 "--",
