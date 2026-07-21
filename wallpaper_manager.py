@@ -487,12 +487,9 @@ class ProcessManager:
             if i > 0:
                 import time
                 time.sleep(0.25)  # Stagger to prevent X11 window stacking races
-                
+
             cmd = [
                 "xwinwrap",
-                "-ni",
-                "-s",
-                "-nf",
                 "-ov",
                 "-g", resolution,
                 "--",
@@ -508,7 +505,7 @@ class ProcessManager:
                 "--ytdl-format=bestvideo",
                 url
             ]
-            
+
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -519,27 +516,32 @@ class ProcessManager:
                 self.wallpaper_processes[monitor_name] = proc
             except Exception as e:
                 print(f"Failed to deploy live wallpaper on {monitor_name}: {e}")
-        # Force all newly created overlay windows to the desktop background layer
+        # Lower all xwinwrap windows to the desktop background layer
         self._lower_wallpaper_windows()
 
     def _lower_wallpaper_windows(self):
-        """Force all xwinwrap overlay windows to the bottom using xdotool (off main thread)."""
+        """Lower all xwinwrap overlay windows to the bottom of the X11 stack (off main thread)."""
         import threading
         threading.Thread(target=self._lower_wallpaper_windows_worker, daemon=True).start()
 
     def _lower_wallpaper_windows_worker(self):
+        """Repeatedly lower xwinwrap windows to outlast any raise-on-expose events."""
         import shutil
         import time
         if not shutil.which("xdotool"):
             return
-        time.sleep(0.5)  # allow windows and mpv embedding to map
-        try:
-            subprocess.run(
-                ["xdotool", "search", "--class", "xwinwrap", "windowlower"],
-                capture_output=True, timeout=5
-            )
-        except Exception as e:
-            print(f"Failed to lower wallpaper windows via xdotool: {e}")
+        # Poll over 2.5 s in 5 passes: initial map + mpv embed raises can happen
+        # up to ~1 s after spawn; repeated lowering ensures we win the race.
+        for delay in (0.4, 0.5, 0.5, 0.5, 0.5):
+            time.sleep(delay)
+            try:
+                subprocess.run(
+                    ["xdotool", "search", "--class", "xwinwrap", "windowlower"],
+                    capture_output=True, timeout=5
+                )
+            except Exception as e:
+                print(f"Failed to lower wallpaper windows via xdotool: {e}")
+                break
     def stop_wallpaper(self):
         """Kills the background xwinwrap and mpv wallpaper process groups."""
         for proc in list(self.wallpaper_processes.values()):
