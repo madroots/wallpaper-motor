@@ -70,7 +70,7 @@ python3 wallpaper_manager.py
 ## Wallpaper Command (What Gets Executed)
 
 ```bash
-xwinwrap -ov -g 2560x1440 -- mpv -wid WID \
+xwinwrap -ni -s -nf -b -un -fdt -g 2560x1440 -- mpv -wid WID \
   --no-osc --osd-level=0 \
   --input-default-bindings=no --input-vo-keyboard=no \
   --no-audio --keep-open=yes --loop-file=inf \
